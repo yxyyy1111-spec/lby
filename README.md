@@ -1,4 +1,4 @@
-# 大笼宝的日程本
+# 大笼宝的日程本 https://yxyyy1111-spec.github.io/lby/
 
 ## 发布到 GitHub Pages
 
