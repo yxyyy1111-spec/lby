@@ -865,17 +865,18 @@ const chimes=(()=>{
     });
     return data;
   }
-  let ctx,bus,previous,lastTime=-1e3;
+  let ctx,bus,previous,lastTime=-1e3,introPending=false;
   const cache=new Map();
   function ensure(){
     if(!ctx||ctx.state==='closed'){
       const Audio=window.AudioContext||window.webkitAudioContext;
       if(!Audio)return false;
-      ctx=new Audio({latencyHint:'interactive'});
+      try{ctx=new Audio({latencyHint:'interactive'})}catch(_){ctx=new Audio()}
       bus=ctx.createGain();bus.connect(ctx.destination);
+      ctx.addEventListener('statechange',tryIntro);
       cache.clear();
     }
-    if(ctx.state!=='running')ctx.resume().catch(()=>{});
+    if(ctx.state!=='running')Promise.resolve(ctx.resume()).then(tryIntro,()=>{});
     return true;
   }
   function quiet(){
@@ -888,10 +889,12 @@ const chimes=(()=>{
   }
   function play(name='save',preview=false){
     const cfg=state.settings;
-    if(!cfg.sound||!cfg.volume||document.hidden||!cues[name])return;
+    if(!cfg.volume||document.hidden||!cues[name])return false;
+    if(!preview&&!(name==='startup'?cfg.startupSound:cfg.sound))return false;
     const now=performance.now();
     // 首次点按既会解锁音频，也可能触发按钮，避免按钮声打断开屏旋律。
-    if(!preview&&previous?.intro&&ctx.currentTime-previous.at<.75&&name!=='finish')return;
+    if(!preview&&name!=='finish'&&name!=='startup'&&
+        (introPending||(previous?.intro&&ctx.currentTime-previous.at<.75)))return false;
     if(!preview&&['hello','tab','turn','date'].includes(name)&&now-lastTime<90)return;
     try{
       if(!ensure())throw Error();
@@ -909,40 +912,41 @@ const chimes=(()=>{
       source.connect(gain);gain.connect(bus);previous={source,gain,intro:name==='startup'&&!preview,at:ctx.currentTime};
       source.onended=()=>{source.disconnect();gain.disconnect();if(previous?.source===source)previous=null};
       source.start();
+      return true;
     }catch(_){if(preview)toast('当前环境无法播放音效，请换用系统浏览器')}
+  }
+  function tryIntro(){
+    if(!introPending||document.hidden||ctx?.state!=='running')return;
+    const cfg=state.settings;
+    if(!cfg.startupSound||!cfg.volume){introPending=false;return}
+    // 只有成功开始播放才算完成。多个手势和异步恢复回调共用这一次机会。
+    if(play('startup'))introPending=false;
+  }
+  function wake(event){
+    if(document.hidden||event?.isTrusted===false||event?.repeat||event?.isComposing)return;
+    const cfg=state.settings;
+    if(!cfg.volume||(!cfg.sound&&!introPending))return;
+    if(ctx?.state==='running'&&!introPending)return;
+    try{
+      if(!ensure()){introPending=false;return}
+      tryIntro();
+    }catch(_){/* 浏览器可能只接受随后的 click 或 touchend。 */}
   }
   function startup(){
     const cfg=state.settings;
-    if(!cfg.sound||!cfg.startupSound||!cfg.volume||document.hidden)return;
-    // 浏览器允许时立即播放。否则在首次用户手势中恢复同一音频上下文。
-    let pending=true;
-    const gestures=['touchend','click','keydown'];
-    function clear(){
-      pending=false;
-      for(const event of gestures)document.removeEventListener(event,activate,true);
-      document.removeEventListener('visibilitychange',cancel);
-      ctx?.removeEventListener('statechange',ready);
+    introPending=cfg.startupSound&&cfg.volume>0;
+    // 立即尝试，并在普通操作、返回前台和系统音频中断后恢复。
+    for(const event of ['pointerdown','pointerup','touchend','click','keydown']){
+      document.addEventListener(event,wake,{capture:true,passive:true});
     }
-    function cancel(){if(document.hidden)clear()}
-    function ready(){
-      if(pending&&ctx.state==='running')begin();
-    }
-    function begin(){
-      if(!pending)return;
-      clear();
-      if(state.settings.startupSound)play('startup');
-    }
-    function activate(event){
-      if(!event.isTrusted||event.repeat||event.isComposing)return;
-      begin();
-    }
-    for(const event of gestures)document.addEventListener(event,activate,{capture:true,passive:true});
-    document.addEventListener('visibilitychange',cancel);
-    try{
-      if(!ensure()){clear();return}
-      ctx.addEventListener('statechange',ready);
-      ready();
-    }catch(_){/* 部分浏览器要求在手势回调中创建音频上下文。 */}
+    window.addEventListener('pageshow',wake);
+    document.addEventListener('visibilitychange',()=>{if(document.hidden)quiet();else wake()});
+    wake();
+  }
+  function syncSettings(){
+    const cfg=state.settings;
+    if(!cfg.startupSound||!cfg.volume)introPending=false;
+    if(!cfg.volume||(previous?.intro?!cfg.startupSound:!cfg.sound))quiet();
   }
   function panel(refresh){
     const types=Object.entries(timbres);
@@ -971,7 +975,7 @@ const chimes=(()=>{
       if(+range.value===0)quiet();
     };
     range.onchange=()=>{
-      if(commit(()=>state.settings.volume=+range.value,{alarms:false,render:false}))play('save',true);
+      if(commit(()=>state.settings.volume=+range.value,{alarms:false,render:false})){syncSettings();play('save',true)}
       update();
     };
     all('[data-demo]',s.node).forEach(b=>b.onclick=()=>{
@@ -980,10 +984,7 @@ const chimes=(()=>{
     });
     update();
   }
-  if(typeof document!=='undefined'){
-    document.addEventListener('visibilitychange',()=>{if(document.hidden)quiet()});
-  }
-  return {play,quiet,panel,timbres,synth,cues,rate,startup};
+  return {play,quiet,panel,timbres,synth,cues,rate,startup,syncSettings};
 })();
 
 </script>
@@ -1751,9 +1752,9 @@ function settings(){
     '</div><p class="hint">自动模式在早上 6 点切换日间，傍晚 6 点切换夜间。</p>'+
     toggle('fx','sparkle','界面动效','控制开屏后的动效。点按开屏可直接跳过。')+
     (cfg.fx?'<div id="particleSettings"><div class="label">粒子数量</div><div class="chips">'+['关闭','少量','原版','丰富'].map((label,i)=>'<button data-level="'+i+'" aria-pressed="'+(i===cfg.particleLevel)+'" class="'+(i===cfg.particleLevel?'chosen':'')+'">'+label+'</button>').join('')+'</div><p class="hint">长按头像收集爱心，快速点六下会下菠萝雨。</p></div>':'')+
-    toggle('sound','sound','音效','控制启动、翻页、勾选和专注等音效。')+
-    (cfg.sound?toggle('startupSound','sparkle','启动音效','打开时播放一次。若未自动播放，轻点屏幕即可。'):'')+
-    (cfg.sound?action('soundOptions','sliders','音色与试听 · '+chimes.timbres[cfg.timbre]+' · '+cfg.volume+'%'):'')+
+    toggle('startupSound','sparkle','启动音效','打开日程本时播放一次，浏览器限制自动播放时随首次点按响起。')+
+    toggle('sound','sound','操作音效','翻页、勾选、专注和头像互动时播放。')+
+    action('soundOptions','sliders','音色与试听 · '+chimes.timbres[cfg.timbre]+' · '+cfg.volume+'%')+
     toggle('notify','bell','日程与专注提醒',reminders)+
     (native&&cfg.notify&&!canNotify?action('noticeSettings','settings','打开系统通知设置'):'')+
     (native&&cfg.notify&&canNotify&&!native.exactAllowed()?action('exact','clock','允许更准时的闹钟提醒'):'')+
@@ -1763,12 +1764,12 @@ function settings(){
     '<div class="label">本机数据</div>'+action('backup','export','导出备份')+action('restore','import','导入备份')+
     (state.events.some(e=>e.sample)?action('clearSamples','trash','清除示例日程'):'')+
     '<p class="hint">记录保存在本机，请定期导出。备份为明文 JSON，包含日程、留白、回望与统计，不含正在进行的计时。请妥善保存。</p>'+
-    '<p class="hint">大笼宝的日程本 · 2.2 · '+(native?'安卓版':'离线网页版')+'</p>';
+    '<p class="hint">大笼宝的日程本 · 2.3 · '+(native?'安卓版':'离线网页版')+'</p>';
     $('homeShortcut').querySelector('img').src=$('avatar').querySelector('img').src;
     desktop.bind();
     if($('startupSound'))$('startupSound').onclick=()=>{
       if(!commit(()=>cfg.startupSound=!cfg.startupSound,{alarms:false,render:false}))return;
-      if(cfg.startupSound)chimes.play('startup',true);else chimes.quiet();
+      if(cfg.startupSound)chimes.play('startup',true);else chimes.syncSettings();
       draw();
     };
     if($('soundOptions'))$('soundOptions').onclick=()=>chimes.panel(draw);
@@ -1781,7 +1782,7 @@ function settings(){
     for(const key of ['fx','sound','notify']){
       $(key).onclick=()=>{
         if(!commit(()=>cfg[key]=!cfg[key],{alarms:key==='notify'}))return;
-        if(key==='sound'){if(cfg.sound)sound('done');else chimes.quiet()}
+        if(key==='sound'){if(cfg.sound)sound('done');else chimes.syncSettings()}
         if(key==='notify'&&cfg.notify){
           if(native)native.requestNotifications();
           else if(window.Notification)Promise.resolve().then(()=>Notification.requestPermission()).then(()=>{if(s.node.isConnected)draw()}).catch(()=>toast('已开启页内提醒'));
