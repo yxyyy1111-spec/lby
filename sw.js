@@ -1,7 +1,7 @@
 'use strict';
 const base = self.registration.scope;
 const prefix = 'dalongbao:' + base + ':';
-const version = prefix + '26961f4f2d86';
+const version = prefix + 'ed2c0584a512';
 const files = ["index.html", "manifest.json", "avatar.jpg", "apple-touch-icon.png", "icon-192.png", "icon-512.png"].map(name => new URL(name, base).href);
 const home = files[0];
 

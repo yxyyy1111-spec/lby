@@ -339,6 +339,7 @@ button.danger{background:var(--rose);color:var(--danger);box-shadow:none}
 #loudValue{float:right;color:var(--green);font-variant-numeric:tabular-nums}
 #loudness{appearance:auto;-webkit-appearance:auto;accent-color:var(--green);background:transparent;border:none;outline-offset:3px;padding:0;height:40px;box-shadow:none}
 #loudness:focus-visible{outline:2px solid var(--orange)}
+.samples [data-demo="startup"]{grid-column:1/-1}
 .samples{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:9px}
 .samples .soft{min-height:46px;color:var(--green);font-size:14px}
 .samples .ico{height:16px;width:16px}
@@ -820,6 +821,8 @@ const chimes=(()=>{
   const timbres={wood:'木琴',bell:'风铃',drop:'水滴'};
   // 每组是 MIDI 音高、音符间距、延音和相对音量。
   const cues={
+    // 开屏：四个主音，末尾以轻柔的低音衬托。额外两列为起音时间和力度。
+    startup:[[67,72,76,79,60],0,.82,.72,[0,.15,.30,.56,.56],[.82,.95,.74,1,.5]],
     save:[[72,79],.086,.32,.8],done:[[76,81,84],.073,.39,.84],
     undo:[[74,69],.079,.22,.64],remove:[[65,57],.06,.17,.6],
     allDone:[[72,76,79,84,88],.094,.56,.92],
@@ -834,14 +837,15 @@ const chimes=(()=>{
   const rate=24000;
   // 水滴的音高随时间上扬，风铃和木琴用不同的泛音与衰减。
   function synth(name,type){
-    const [notes,gap,length,volume]=cues[name];
+    const [notes,gap,length,volume,times,levels]=cues[name];
     const sustain=length*(type==='bell'?1.38:type==='drop'?.9:1);
-    const data=new Float32Array(Math.ceil((sustain+gap*(notes.length-1)+.01)*rate));
+    const last=times?times[times.length-1]:gap*(notes.length-1);
+    const data=new Float32Array(Math.ceil((sustain+last+.01)*rate));
     const tau=Math.PI*2;
     notes.forEach((note,n)=>{
       const hz=440*Math.pow(2,(note-69)/12);
-      const offset=Math.floor(n*gap*rate);
-      const gain=.38*volume*(n===notes.length-1?1:.8);
+      const offset=Math.floor((times?times[n]:n*gap)*rate);
+      const gain=.38*volume*(levels?levels[n]:(n===notes.length-1?1:.8));
       const size=Math.floor(sustain*rate);
       for(let i=0;i<size;i++){
         const t=i/rate,q=i/size;
@@ -886,6 +890,8 @@ const chimes=(()=>{
     const cfg=state.settings;
     if(!cfg.sound||!cfg.volume||document.hidden||!cues[name])return;
     const now=performance.now();
+    // 首次点按既会解锁音频，也可能触发按钮，避免按钮声打断开屏旋律。
+    if(!preview&&previous?.intro&&ctx.currentTime-previous.at<.75&&name!=='finish')return;
     if(!preview&&['hello','tab','turn','date'].includes(name)&&now-lastTime<90)return;
     try{
       if(!ensure())throw Error();
@@ -900,14 +906,47 @@ const chimes=(()=>{
       const source=ctx.createBufferSource(),gain=ctx.createGain();
       source.buffer=cache.get(code);
       bus.gain.setValueAtTime(Math.pow(cfg.volume/100,1.25),ctx.currentTime);
-      source.connect(gain);gain.connect(bus);previous={source,gain};
+      source.connect(gain);gain.connect(bus);previous={source,gain,intro:name==='startup'&&!preview,at:ctx.currentTime};
       source.onended=()=>{source.disconnect();gain.disconnect();if(previous?.source===source)previous=null};
       source.start();
     }catch(_){if(preview)toast('当前环境无法播放音效，请换用系统浏览器')}
   }
+  function startup(){
+    const cfg=state.settings;
+    if(!cfg.sound||!cfg.startupSound||!cfg.volume||document.hidden)return;
+    // 浏览器允许时立即播放。否则在首次用户手势中恢复同一音频上下文。
+    let pending=true;
+    const gestures=['touchend','click','keydown'];
+    function clear(){
+      pending=false;
+      for(const event of gestures)document.removeEventListener(event,activate,true);
+      document.removeEventListener('visibilitychange',cancel);
+      ctx?.removeEventListener('statechange',ready);
+    }
+    function cancel(){if(document.hidden)clear()}
+    function ready(){
+      if(pending&&ctx.state==='running')begin();
+    }
+    function begin(){
+      if(!pending)return;
+      clear();
+      if(state.settings.startupSound)play('startup');
+    }
+    function activate(event){
+      if(!event.isTrusted||event.repeat||event.isComposing)return;
+      begin();
+    }
+    for(const event of gestures)document.addEventListener(event,activate,{capture:true,passive:true});
+    document.addEventListener('visibilitychange',cancel);
+    try{
+      if(!ensure()){clear();return}
+      ctx.addEventListener('statechange',ready);
+      ready();
+    }catch(_){/* 部分浏览器要求在手势回调中创建音频上下文。 */}
+  }
   function panel(refresh){
     const types=Object.entries(timbres);
-    const demos=[['turn','翻月'],['save','保存'],['done','勾选'],['allDone','全部完成'],['finish','专注结束'],['rain','菠萝雨']];
+    const demos=[['startup','启动音效'],['turn','翻月'],['save','保存'],['done','勾选'],['allDone','全部完成'],['finish','专注结束'],['rain','菠萝雨']];
     const s=sheet('音效与音量',
       '<div class="label">音色</div><div class="chips voices">'+types.map(([key,name])=>'<button data-tone="'+key+'">'+name+'</button>').join('')+'</div>'+
       '<label for="loudness" class="soundLabel">音量 <b id="loudValue"></b></label><input type="range" id="loudness" min="0" max="100" step="1">'+
@@ -944,7 +983,7 @@ const chimes=(()=>{
   if(typeof document!=='undefined'){
     document.addEventListener('visibilitychange',()=>{if(document.hidden)quiet()});
   }
-  return {play,quiet,panel,timbres,synth,cues,rate};
+  return {play,quiet,panel,timbres,synth,cues,rate,startup};
 })();
 
 </script>
@@ -1020,7 +1059,7 @@ const pri=['','要紧','普通','随手'];
 const baseTimer = (minutes=25) => ({minutes,remaining:minutes*60,end:0,task:''});
 function blank() {
   return {events:[],pool:[],journal:{},weekly:{},pomoCount:{},focusMinutes:{},timer:baseTimer(),settings:{
-    theme:'auto',notify:false,particleLevel:2,fx:!matchMedia('(prefers-reduced-motion: reduce)').matches,sound:true,timbre:'wood',volume:58
+    theme:'auto',notify:false,particleLevel:2,fx:!matchMedia('(prefers-reduced-motion: reduce)').matches,sound:true,startupSound:true,timbre:'wood',volume:58
   }};
 }
 let toastId;
@@ -1712,7 +1751,8 @@ function settings(){
     '</div><p class="hint">自动模式在早上 6 点切换日间，傍晚 6 点切换夜间。</p>'+
     toggle('fx','sparkle','界面动效','控制开屏后的动效。点按开屏可直接跳过。')+
     (cfg.fx?'<div id="particleSettings"><div class="label">粒子数量</div><div class="chips">'+['关闭','少量','原版','丰富'].map((label,i)=>'<button data-level="'+i+'" aria-pressed="'+(i===cfg.particleLevel)+'" class="'+(i===cfg.particleLevel?'chosen':'')+'">'+label+'</button>').join('')+'</div><p class="hint">长按头像收集爱心，快速点六下会下菠萝雨。</p></div>':'')+
-    toggle('sound','sound','操作音效','翻页、勾选、专注和头像互动时播放。')+
+    toggle('sound','sound','音效','控制启动、翻页、勾选和专注等音效。')+
+    (cfg.sound?toggle('startupSound','sparkle','启动音效','打开时播放一次。若未自动播放，轻点屏幕即可。'):'')+
     (cfg.sound?action('soundOptions','sliders','音色与试听 · '+chimes.timbres[cfg.timbre]+' · '+cfg.volume+'%'):'')+
     toggle('notify','bell','日程与专注提醒',reminders)+
     (native&&cfg.notify&&!canNotify?action('noticeSettings','settings','打开系统通知设置'):'')+
@@ -1726,6 +1766,11 @@ function settings(){
     '<p class="hint">大笼宝的日程本 · 2.2 · '+(native?'安卓版':'离线网页版')+'</p>';
     $('homeShortcut').querySelector('img').src=$('avatar').querySelector('img').src;
     desktop.bind();
+    if($('startupSound'))$('startupSound').onclick=()=>{
+      if(!commit(()=>cfg.startupSound=!cfg.startupSound,{alarms:false,render:false}))return;
+      if(cfg.startupSound)chimes.play('startup',true);else chimes.quiet();
+      draw();
+    };
     if($('soundOptions'))$('soundOptions').onclick=()=>chimes.panel(draw);
     all('[data-theme-choice]',s.node).forEach(b=>b.onclick=()=>{
       commit(()=>cfg.theme=b.dataset.themeChoice,{alarms:false});draw();
@@ -1797,7 +1842,7 @@ function normalize(raw,local=false){
     }
   }
   const cfg=raw.settings||{};
-  for(const field of ['fx','sound','notify'])if(typeof cfg[field]==='boolean')s.settings[field]=cfg[field];
+  for(const field of ['fx','sound','startupSound','notify'])if(typeof cfg[field]==='boolean')s.settings[field]=cfg[field];
   if(Object.prototype.hasOwnProperty.call(chimes.timbres,cfg.timbre)&&typeof cfg.timbre==='string')s.settings.timbre=cfg.timbre;
   if(Number.isInteger(cfg.volume)&&cfg.volume>=0&&cfg.volume<=100)s.settings.volume=cfg.volume;
   if([0,1,2,3].includes(cfg.particleLevel))s.settings.particleLevel=cfg.particleLevel;
@@ -2492,6 +2537,6 @@ const desktop=(()=>{
 })();
 
 </script>
-<script>desktop.init()</script>
+<script>chimes.startup();desktop.init()</script>
 </body>
 </html>
